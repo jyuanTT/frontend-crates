@@ -1435,9 +1435,28 @@ mod tests {
             {"type":"text","text":"IMAGE_USER"},
             {"type":"image_url","image_url":{"url":"https://example.com/user"},"uuid":"IMAGE_USER"}
         ]});
+        // A later assistant turn reuses the call IDs in the opposite order.
+        // Each run must use its own call list, even with media between runs.
+        let mut next_assistant = assistant.clone();
+        next_assistant["tool_calls"]
+            .as_array_mut()
+            .unwrap()
+            .reverse();
         for (messages, expected) in [
             (json!([assistant, b, a]), vec![0, 2, 1]),
             (json!([assistant, b, user, a]), vec![0, 1, 2, 3]),
+            (
+                json!([
+                    assistant,
+                    b,
+                    a,
+                    user,
+                    next_assistant,
+                    tool("a", &["VIDEO_NEXT_A", "IMAGE_NEXT_A"]),
+                    tool("b", &["IMAGE_NEXT_B", "VIDEO_NEXT_B"])
+                ]),
+                vec![0, 2, 1, 3, 4, 6, 5],
+            ),
             (
                 json!([assistant, b, tool("unknown", &["VIDEO_UNKNOWN"])]),
                 vec![0, 1, 2],
@@ -1619,11 +1638,6 @@ mod tests {
             })
             .collect();
         std::fs::write(&model, bytes).unwrap();
-        std::fs::write(
-            dir.path().join("config.json"),
-            json!({"model_type":"kimi_k3"}).to_string(),
-        )
-        .unwrap();
         let added: serde_json::Map<String, Value> = SPECIAL_IDS
             .iter()
             .map(|(token, id)| (id.to_string(), json!({"content":token})))
@@ -1633,9 +1647,6 @@ mod tests {
             json!({"added_tokens_decoder":added}).to_string(),
         )
         .unwrap();
-        let tokenizer =
-            dynamo_tokenizers::TikTokenTokenizer::from_file_auto(model.to_str().unwrap()).unwrap();
-
         let literal = "<|media_content|><|media_pad|>";
         let request = Request::new(json!([
             {"role": "system", "content": literal},
@@ -1658,7 +1669,6 @@ mod tests {
             },
             {"role": "tool", "tool_call_id": "call_1", "content": literal}
         ]));
-        let prompt = fmt().render_prompt(&request).unwrap();
         let slots = |ids: &[u32]| -> Vec<u32> {
             ids.iter()
                 .copied()
@@ -1666,12 +1676,26 @@ mod tests {
                 .collect()
         };
 
-        let segmented = tokenizer
-            .encode_segments(&prompt.encode_segments().unwrap())
+        for model_type in ["kimi_k3", "kimi_k31"] {
+            std::fs::write(
+                dir.path().join("config.json"),
+                json!({"model_type":model_type}).to_string(),
+            )
             .unwrap();
-        assert_eq!(slots(segmented.token_ids()), [163605, 163603]);
-        let flattened = tokenizer.encode(prompt.as_str()).unwrap();
-        assert!(slots(flattened.token_ids()).len() > 2);
+            let tokenizer =
+                dynamo_tokenizers::TikTokenTokenizer::from_file_auto(model.to_str().unwrap())
+                    .unwrap();
+            let crate::PromptFormatter::OAI(formatter) =
+                crate::kimi_k3_formatter_for(&Some(model_type.to_owned()), "served-alias", true)
+                    .unwrap();
+            let prompt = formatter.render_prompt(&request).unwrap();
+            let segmented = tokenizer
+                .encode_segments(&prompt.encode_segments().unwrap())
+                .unwrap();
+            assert_eq!(slots(segmented.token_ids()), [163605, 163603]);
+            let flattened = tokenizer.encode(prompt.as_str()).unwrap();
+            assert!(slots(flattened.token_ids()).len() > 2);
+        }
     }
 
     #[test]

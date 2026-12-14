@@ -20,6 +20,7 @@ Patches 1 to 4 are in `parsers/v1/src/tool_calling/xml/glm47_parser.rs` (plus tw
 `conformance/utils/src/glm47_schema_cases.json`); 5 and 6 also touch the streaming jail (`parsers/v1/src/tool_calling/jail/`).
 Patch 7 is in `parsers/v1/src/tool_calling/xtml/kimi_k3_parser.rs` and reuses patch 4's helpers from the GLM-4.7 parser.
 Patches 8–11 are in `renderer/` (crate `dynamo-renderer`), gated on `cargo test -p dynamo-renderer`.
+Patch 12 also touches `tokenizers/` (crate `dynamo-tokenizers`).
 
 | # | Patch | Upstream status |
 | --- | --- | --- |
@@ -34,6 +35,7 @@ Patches 8–11 are in `renderer/` (crate `dynamo-renderer`), gated on `cargo tes
 | 9 | kimi_k3 renderer: refuse a strict tool whose parameter schema requires itself through `$ref`, required properties or non-empty arrays | Not submitted. On 10.0.7 only. The Moonshot verifier expects the refusal; it is here so the stack needs no ai-dynamo change for it. |
 | 10 | kimi_k3 renderer: gather media in the same tool-result order used to render the prompt | Kimi portion of [upstream #283](https://github.com/ai-dynamo/frontend-crates/pull/283), backported to 10.0.7. |
 | 11 | kimi_k3 renderer: emit one special `<\|media_content\|>` (163603) per video part, the slot SGLang uses; an image keeps its one `<\|media_pad\|>` (163605) and literal marker text stays ordinary | Not submitted. On 10.0.7 only. The worker reads the order across kinds from the two slot ids and expands video frames; with patch 10 each per-kind media list is in slot order, so no frontend `multi_modal_order` is needed. |
+| 12 | Recognize `kimi_k31` (K3.1 Pro) in the native XTML formatter factory and tiktoken pattern lookup, including when a served-model alias is used | Model-type detection from [upstream #575](https://github.com/ai-dynamo/frontend-crates/pull/575), backported to 10.0.7. |
 
 On 11.0.11 patch 1 is absent (upstream has it): patch 2 as re-applied there also keeps upstream's own changes to the
 file since 10.0.7 (`has_unsupported_schema_ref_scope` is `pub(crate)` for #517; whitespace between `</arg_key>` and
@@ -61,11 +63,14 @@ or the gap reopens at every uplift.
 
 ## How the stack consumes a branch
 
-The ai-dynamo wheel pins `dynamo-parsers` from crates.io, so the stack builds the wheel with
+For K3 video on ai-dynamo 1.6.0, point the d-gen wheel builder's `FRONTEND_CRATES_REPO` at the
+repository advertising the revision and pin its full SHA as `FRONTEND_CRATES_COMMIT` in `dynamo.lock`.
+`dynamo-parsers-v10.0.7+tt.4` predates the video slot. A commit from the PR branch can be used before
+a new vendor tag exists.
 
-```toml
-[patch.crates-io]
-dynamo-parsers = { git = "https://github.com/tt-asaigal/frontend-crates", tag = "dynamo-parsers-v10.0.7+tt.1" }
-```
-
-in ai-dynamo's workspace `Cargo.toml`. The patched crate must carry the same version as the pin.
+Set `DYNAMO_SWAP_CRATES="dynamo-parsers dynamo-protocols dynamo-renderer dynamo-tokenizers"` when
+building the wheels. A parser-only swap (even with protocols) leaves the crates.io renderer in the
+wheel. The Python bindings are their own Cargo workspace: the wheel builder patches the four crates
+there from the **same checkout**, so protocol and tokenizer types are shared. Its bindings lock
+should resolve exactly one path package for each: `dynamo-parsers` 10.0.7, `dynamo-protocols` 8.2.0,
+`dynamo-renderer` 8.0.3 and `dynamo-tokenizers` 3.1.1.

@@ -54,9 +54,8 @@ pub fn deepseek_formatter_for(
     None
 }
 
-/// If the model is Kimi K3, return its native XTML formatter. K3 ships no
-/// Jinja chat template and must preserve special-vs-ordinary segment boundaries
-/// until tokenization.
+/// Kimi K3 and K3.1 ship no Jinja chat template. Their native XTML formatter
+/// must preserve special-vs-ordinary segment boundaries until tokenization.
 pub fn kimi_k3_formatter_for(
     model_type_lower: &Option<String>,
     display_name_lower: &str,
@@ -78,7 +77,7 @@ pub fn kimi_k3_formatter_for(
 
 fn is_kimi_k3(model_type_lower: &Option<String>, display_name_lower: &str) -> bool {
     match model_type_lower.as_deref() {
-        Some("kimi_k3") => true,
+        Some("kimi_k3" | "kimi_k31") => true,
         Some(_) => false,
         None => ["kimi-k3", "kimi_k3", "kimik3"]
             .iter()
