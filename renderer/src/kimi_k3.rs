@@ -23,10 +23,10 @@ const OPEN_TOKEN: &str = "<|open|>";
 const CLOSE_TOKEN: &str = "<|close|>";
 const SEP_TOKEN: &str = "<|sep|>";
 const END_OF_MSG_TOKEN: &str = "<|end_of_msg|>";
-/// The one token this renderer emits per image or video, in content-part order.
+/// The one token this renderer emits per image.
 ///
 /// This is the canonical frontend contract: exactly one `<|media_pad|>` per
-/// source, not per video frame. It is a registered special token in the K3
+/// image, for every engine. It is a registered special token in the K3
 /// tokenizer (`config.json`'s `media_placeholder_token_id`), so it encodes to
 /// a single id and stays one id no matter what surrounds it.
 ///
@@ -36,11 +36,17 @@ const END_OF_MSG_TOKEN: &str = "<|end_of_msg|>";
 /// (vLLM) convert from the pad on the worker side, where a single known id is
 /// a reliable thing to substitute; matching a shattered string is not.
 ///
-/// For images this is equivalent to calling the checkpoint's own
+/// Equivalent to calling the checkpoint's own
 /// `encoding_k3.build_chat_segments(image_prompts=["<|media_pad|>"] * n)` —
 /// `image_prompts` is the model author's hook for exactly this choice, and
 /// `<|kimi_image_placeholder|>` is only its `None` fallback.
 const MEDIA_PAD: &str = "<|media_pad|>";
+/// The one token this renderer emits per video, as SGLang's K3 serving does.
+///
+/// It differs from the image token so a worker can tell the two kinds apart
+/// by position: media reaches it as one list per kind. The worker expands the
+/// frames.
+const MEDIA_CONTENT: &str = "<|media_content|>";
 const VALID_THINKING_EFFORTS: &[&str] = &["low", "high", "max"];
 
 #[derive(Debug, Clone)]
@@ -606,9 +612,8 @@ fn render_content_segments(
         Value::Array(parts) => {
             for part in parts {
                 match part.get("type").and_then(Value::as_str) {
-                    Some("image" | "image_url" | "video" | "video_url") => {
-                        control(segments, MEDIA_PAD)
-                    }
+                    Some("image" | "image_url") => control(segments, MEDIA_PAD),
+                    Some("video" | "video_url") => control(segments, MEDIA_CONTENT),
                     _ => {
                         if let Some(part_text) = part.get("text") {
                             text(segments, value_as_body_text(part_text)?);
@@ -1401,6 +1406,7 @@ mod tests {
                 .iter()
                 .any(|segment| segment.text.contains("kimi_image_placeholder")),
         );
+        assert!(!segments.iter().any(|segment| segment.text == MEDIA_CONTENT));
     }
 
     #[test]
@@ -1412,23 +1418,28 @@ mod tests {
         let tool = |id: &str, labels: &[&str]| {
             json!({
                 "role":"tool", "tool_call_id":id,
-                "content":labels.iter().flat_map(|label| [
-                    json!({"type":"text","text":label}),
-                    json!({"type":"image_url","image_url":{"url":format!("https://example.com/{label}")},"uuid":label})
-                ]).collect::<Vec<_>>()
+                "content":labels.iter().flat_map(|label| {
+                    let url = format!("https://example.com/{label}");
+                    let media = if label.starts_with("VIDEO") {
+                        json!({"type":"video_url","video_url":{"url":url},"uuid":label})
+                    } else {
+                        json!({"type":"image_url","image_url":{"url":url},"uuid":label})
+                    };
+                    [json!({"type":"text","text":label}), media]
+                }).collect::<Vec<_>>()
             })
         };
-        let a = tool("a", &["MEDIA_A1", "MEDIA_A2"]);
-        let b = tool("b", &["MEDIA_B"]);
+        let a = tool("a", &["IMAGE_A1", "VIDEO_A2"]);
+        let b = tool("b", &["VIDEO_B1", "IMAGE_B2"]);
         let user = json!({"role":"user","content":[
-            {"type":"text","text":"MEDIA_USER"},
-            {"type":"image_url","image_url":{"url":"https://example.com/user"},"uuid":"MEDIA_USER"}
+            {"type":"text","text":"IMAGE_USER"},
+            {"type":"image_url","image_url":{"url":"https://example.com/user"},"uuid":"IMAGE_USER"}
         ]});
         for (messages, expected) in [
             (json!([assistant, b, a]), vec![0, 2, 1]),
             (json!([assistant, b, user, a]), vec![0, 1, 2, 3]),
             (
-                json!([assistant, b, tool("unknown", &["MEDIA_UNKNOWN"])]),
+                json!([assistant, b, tool("unknown", &["VIDEO_UNKNOWN"])]),
                 vec![0, 1, 2],
             ),
         ] {
@@ -1440,7 +1451,7 @@ mod tests {
                     .media_message_order(request)
                     .unwrap_or_else(|| (0..messages.as_array().unwrap().len()).collect());
                 assert_eq!(order, expected);
-                // Text labels beside real images make placeholder order observable.
+                // Text labels beside real media make placeholder order observable.
                 let labels: Vec<_> = order
                     .iter()
                     .flat_map(|&index| {
@@ -1460,42 +1471,207 @@ mod tests {
                     positions.windows(2).all(|pair| pair[0] < pair[1]),
                     "{prompt}"
                 );
-                assert_eq!(prompt.matches(MEDIA_PAD).count(), labels.len());
+                let slot = |label: &str| {
+                    if label.starts_with("VIDEO") {
+                        MEDIA_CONTENT
+                    } else {
+                        MEDIA_PAD
+                    }
+                };
+                for &label in &labels {
+                    assert!(
+                        prompt.contains(&format!("{label}{}", slot(label))),
+                        "{prompt}"
+                    );
+                }
+                for kind in [MEDIA_PAD, MEDIA_CONTENT] {
+                    assert_eq!(
+                        prompt.matches(kind).count(),
+                        labels.iter().filter(|&&label| slot(label) == kind).count()
+                    );
+                }
             }
         }
     }
 
-    #[test]
-    fn public_mixed_content_preserves_text_and_media_boundaries() {
-        let request: dynamo_protocols::types::CreateChatCompletionRequest =
-            serde_json::from_value(json!({"model":"kimi-k3", "messages":[{
-                "role":"user", "content":[
-                    {"type":"text","text":"first"},
-                    {"type":"image_url","image_url":{"url":"https://example.com/a.png"}},
-                    {"type":"text","text":"next <|media_pad|>"},
-                    {"type":"video_url","video_url":{"url":"https://example.com/b.mp4"}},
-                    {"type":"image_url","image_url":{"url":"https://example.com/a.png"}},
-                    {"type":"text","text":"last"}
-                ]
-            }]}))
-            .unwrap();
+    fn user_content_segments(content: Value) -> Vec<(String, bool)> {
+        fn is(segment: &RenderedSegment, token: &str) -> bool {
+            segment.allow_special && segment.text == token
+        }
+        let request: dynamo_protocols::types::CreateChatCompletionRequest = serde_json::from_value(
+            json!({"model":"kimi-k3", "messages":[{"role":"user", "content":content}]}),
+        )
+        .unwrap();
         let prompt = fmt().render_prompt(&request).unwrap();
-        let segments = prompt.segments().unwrap();
-        let start = segments.iter().position(|s| s.text == "first").unwrap();
-        assert_eq!(
-            segments[start..start + 6]
-                .iter()
-                .map(|s| (s.text.as_str(), s.allow_special))
-                .collect::<Vec<_>>(),
-            [
-                ("first", false),
-                (MEDIA_PAD, true),
-                ("next <|media_pad|>", false),
-                (MEDIA_PAD, true),
-                (MEDIA_PAD, true),
-                ("last", false),
-            ]
-        );
+        prompt
+            .segments()
+            .unwrap()
+            .iter()
+            .skip_while(|segment| segment.text != "user")
+            .skip_while(|segment| !is(segment, SEP_TOKEN))
+            .skip(1)
+            .take_while(|segment| !is(segment, CLOSE_TOKEN))
+            .map(|segment| (segment.text.clone(), segment.allow_special))
+            .collect()
+    }
+
+    #[test]
+    fn public_content_renders_one_slot_per_media_part_by_kind() {
+        let text = |body: &str| json!({"type":"text","text":body});
+        let image = || json!({"type":"image_url","image_url":{"url":"https://example.com/a.png"}});
+        let video = || json!({"type":"video_url","video_url":{"url":"https://example.com/b.mp4"}});
+        let literal = "next <|media_pad|> <|media_content|>";
+        for (content, expected) in [
+            (
+                json!([
+                    text("first"),
+                    image(),
+                    text(literal),
+                    video(),
+                    image(),
+                    text("last")
+                ]),
+                vec![
+                    ("first", false),
+                    (MEDIA_PAD, true),
+                    (literal, false),
+                    (MEDIA_CONTENT, true),
+                    (MEDIA_PAD, true),
+                    ("last", false),
+                ],
+            ),
+            (
+                json!([video(), text("then"), video(), video(), text("end")]),
+                vec![
+                    (MEDIA_CONTENT, true),
+                    ("then", false),
+                    (MEDIA_CONTENT, true),
+                    (MEDIA_CONTENT, true),
+                    ("end", false),
+                ],
+            ),
+            (
+                json!([image(), text("and"), image()]),
+                vec![(MEDIA_PAD, true), ("and", false), (MEDIA_PAD, true)],
+            ),
+            (json!([video()]), vec![(MEDIA_CONTENT, true)]),
+            (json!([text(literal)]), vec![(literal, false)]),
+            (json!(literal), vec![(literal, false)]),
+        ] {
+            let segments = user_content_segments(content);
+            assert_eq!(
+                segments
+                    .iter()
+                    .map(|(text, allow_special)| (text.as_str(), *allow_special))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn image_only_and_video_only_prompts_differ_only_in_the_slot() {
+        let render = |kind: &str| {
+            let mut request = Request::new(json!([{
+                "role": "user",
+                "content": [
+                    {"type": kind, kind: {"url": "http://example.com/a"}},
+                    {"type": "text", "text": "describe"}
+                ]
+            }]));
+            request
+                .args
+                .insert("thinking".to_string(), Value::Bool(false));
+            fmt().render(&request).unwrap()
+        };
+        let expected = |slot: &str| {
+            format!(
+                "<|open|>message role=\"user\"<|sep|>{slot}describe\
+                 <|close|>message<|sep|><|end_of_msg|>\
+                 <|open|>message role=\"assistant\"<|sep|>\
+                 <|open|>response<|sep|>"
+            )
+        };
+        assert_eq!(render("image_url"), expected(MEDIA_PAD));
+        assert_eq!(render("video_url"), expected(MEDIA_CONTENT));
+    }
+
+    #[test]
+    fn client_text_never_encodes_to_a_media_slot_id() {
+        use dynamo_tokenizers::traits::Encoder;
+
+        const SPECIAL_IDS: [(&str, u32); 6] = [
+            (END_OF_MSG_TOKEN, 163586),
+            (OPEN_TOKEN, 163587),
+            (CLOSE_TOKEN, 163588),
+            (SEP_TOKEN, 163589),
+            (MEDIA_CONTENT, 163603),
+            (MEDIA_PAD, 163605),
+        ];
+        const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("tiktoken.model");
+        let bytes: String = (0..=255u8)
+            .map(|byte| {
+                let first = BASE64[usize::from(byte >> 2)] as char;
+                let second = BASE64[usize::from((byte & 3) << 4)] as char;
+                format!("{first}{second}== {byte}\n")
+            })
+            .collect();
+        std::fs::write(&model, bytes).unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            json!({"model_type":"kimi_k3"}).to_string(),
+        )
+        .unwrap();
+        let added: serde_json::Map<String, Value> = SPECIAL_IDS
+            .iter()
+            .map(|(token, id)| (id.to_string(), json!({"content":token})))
+            .collect();
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            json!({"added_tokens_decoder":added}).to_string(),
+        )
+        .unwrap();
+        let tokenizer =
+            dynamo_tokenizers::TikTokenTokenizer::from_file_auto(model.to_str().unwrap()).unwrap();
+
+        let literal = "<|media_content|><|media_pad|>";
+        let request = Request::new(json!([
+            {"role": "system", "content": literal},
+            {"role": "user", "name": literal, "content": [
+                {"type": "text", "text": literal},
+                {"type": "image_url", "image_url": {"url": "http://example.com/a.png"}},
+                {"type": "text", "text": literal},
+                {"type": "video_url", "video_url": {"url": "http://example.com/b.mp4"}},
+                {"type": "text", "text": literal}
+            ]},
+            {
+                "role": "assistant",
+                "reasoning_content": literal,
+                "content": literal,
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "calc", "arguments": json!({"x": literal}).to_string()}
+                }]
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": literal}
+        ]));
+        let prompt = fmt().render_prompt(&request).unwrap();
+        let slots = |ids: &[u32]| -> Vec<u32> {
+            ids.iter()
+                .copied()
+                .filter(|id| [163603, 163605].contains(id))
+                .collect()
+        };
+
+        let segmented = tokenizer
+            .encode_segments(&prompt.encode_segments().unwrap())
+            .unwrap();
+        assert_eq!(slots(segmented.token_ids()), [163605, 163603]);
+        let flattened = tokenizer.encode(prompt.as_str()).unwrap();
+        assert!(slots(flattened.token_ids()).len() > 2);
     }
 
     #[test]
